@@ -13,6 +13,7 @@
 //===----------------------------------------------------------------------===//
 
 @preconcurrency import Crypto
+import _CryptoExtras
 import Foundation
 import NIOCore
 import NIOFoundationCompat
@@ -42,6 +43,9 @@ extension NIOSSHSignature {
 
         case ecdsaP521(P521.Signing.ECDSASignature)
 
+        // Classic ssh-rsa signatures (PKCS#1 v1.5 + SHA-1).
+        case rsaSHA1(RawBytes)
+
         internal enum RawBytes {
             case byteBuffer(ByteBuffer)
             case data(Data)
@@ -59,6 +63,9 @@ extension NIOSSHSignature {
 
     /// The prefix of a P521 ECDSA public key.
     fileprivate static let ecdsaP521SignaturePrefix = "ecdsa-sha2-nistp521".utf8
+
+    /// The prefix of a classic RSA signature.
+    fileprivate static let rsaSHA1SignaturePrefix = "ssh-rsa".utf8
 }
 
 extension NIOSSHSignature.BackingSignature.RawBytes: Equatable {
@@ -93,10 +100,13 @@ extension NIOSSHSignature.BackingSignature: Equatable {
             return lhs.rawRepresentation == rhs.rawRepresentation
         case (.ecdsaP521(let lhs), .ecdsaP521(let rhs)):
             return lhs.rawRepresentation == rhs.rawRepresentation
+        case (.rsaSHA1(let lhs), .rsaSHA1(let rhs)):
+            return lhs == rhs
         case (.ed25519, _),
             (.ecdsaP256, _),
             (.ecdsaP384, _),
-            (.ecdsaP521, _):
+            (.ecdsaP521, _),
+            (.rsaSHA1, _):
             return false
         }
     }
@@ -117,6 +127,9 @@ extension NIOSSHSignature.BackingSignature: Hashable {
         case .ecdsaP521(let sig):
             hasher.combine(3)
             hasher.combine(sig.rawRepresentation)
+        case .rsaSHA1(let sig):
+            hasher.combine(4)
+            hasher.combine(sig)
         }
     }
 }
@@ -134,6 +147,8 @@ extension ByteBuffer {
             return self.writeECDSAP384Signature(baseSignature: sig)
         case .ecdsaP521(let sig):
             return self.writeECDSAP521Signature(baseSignature: sig)
+        case .rsaSHA1(let sig):
+            return self.writeRSASHA1Signature(signatureBytes: sig)
         }
     }
 
@@ -212,6 +227,19 @@ extension ByteBuffer {
         return writtenLength
     }
 
+    private mutating func writeRSASHA1Signature(signatureBytes: NIOSSHSignature.BackingSignature.RawBytes) -> Int {
+        var writtenLength = self.writeSSHString(NIOSSHSignature.rsaSHA1SignaturePrefix)
+
+        switch signatureBytes {
+        case .byteBuffer(var buf):
+            writtenLength += self.writeSSHString(&buf)
+        case .data(let d):
+            writtenLength += self.writeSSHString(d)
+        }
+
+        return writtenLength
+    }
+
     mutating func readSSHSignature() throws -> NIOSSHSignature? {
         try self.rewindOnNilOrError { buffer in
             // The wire format always begins with an SSH string containing the signature format identifier. Let's grab that.
@@ -229,6 +257,8 @@ extension ByteBuffer {
                 return try buffer.readECDSAP384Signature()
             } else if bytesView.elementsEqual(NIOSSHSignature.ecdsaP521SignaturePrefix) {
                 return try buffer.readECDSAP521Signature()
+            } else if bytesView.elementsEqual(NIOSSHSignature.rsaSHA1SignaturePrefix) {
+                return try buffer.readRSASHA1Signature()
             } else {
                 // We don't know this signature type.
                 let signature =
@@ -313,6 +343,18 @@ extension ByteBuffer {
         return try NIOSSHSignature(
             backingSignature: .ecdsaP521(ECDSASignatureHelper.toECDSASignature(r: rBytes, s: sBytes))
         )
+    }
+
+    /// A helper function that reads a classic ssh-rsa signature.
+    ///
+    /// Not safe to call from arbitrary code as this does not return the reader index on failure: it relies on the caller performing
+    /// the rewind.
+    private mutating func readRSASHA1Signature() throws -> NIOSSHSignature? {
+        guard let sigBytes = self.readSSHString() else {
+            return nil
+        }
+
+        return NIOSSHSignature(backingSignature: .rsaSHA1(.byteBuffer(sigBytes)))
     }
 }
 
